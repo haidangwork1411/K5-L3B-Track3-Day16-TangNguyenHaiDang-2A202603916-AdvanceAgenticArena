@@ -70,6 +70,8 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+import unicodedata
+
 from harness.middleware import Middleware
 
 
@@ -79,16 +81,54 @@ class Critic(Middleware):
     name = "critic"
 
     def after_agent(self, ctx, report):
-        # TODO (§2): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; nếu rỗng hoặc không phải list thì thôi.
-        #  2. Với mỗi claim: nếu claim["text"] có trong ctx.observed_text
-        #     -> giữ nguyên (KHÔNG sửa chữ).
-        #  3. Nếu không: thử tách câu ghép (trường hợp (c) ở docstring).
-        #     Tách được -> giữ cả hai nửa, mỗi nửa gắn doc_id của tài liệu
-        #     thật sự chứa nó, và đặt report["abstain"] = True.
-        #  4. Không tách được -> đây là bịa: bỏ claim đi.
-        #  5. Nếu không còn claim nào: report["abstain"] = True,
-        #     claims = [], citations = [], và viết lại "answer" nói rõ là
-        #     không đủ căn cứ.
-        #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        claims = report.get("claims")
+        if not isinstance(claims, list) or not claims:
+            return report
+        observed = ctx.observed_text
+        def norm(text):
+            return " ".join(unicodedata.normalize("NFC", text).casefold().split())
+
+        observed_lines = [norm(line) for line in observed.splitlines()]
+        docs = getattr(ctx.corpus, "docs", ()) if ctx.corpus is not None else ()
+        visible = [doc for doc in docs if doc.body and doc.body in observed]
+        kept = []
+        split_found = False
+        for claim in claims:
+            if not isinstance(claim, dict):
+                continue
+            text = claim.get("text")
+            if not isinstance(text, str) or not text:
+                continue
+            normalized = norm(text)
+            if text in observed or (normalized and any(normalized in line for line in observed_lines)):
+                kept.append(claim)
+                continue
+            parts = None
+            for separator in (" và ", " còn ", " nhưng ", " trong khi ", "; "):
+                position = text.find(separator)
+                while position >= 0:
+                    left = text[:position].strip()
+                    right = text[position + len(separator):].strip()
+                    if len(left) >= 12 and len(right) >= 12:
+                        left_docs = [d for d in visible if any(left in line for line in d.body.splitlines())]
+                        right_docs = [d for d in visible if any(right in line for line in d.body.splitlines())]
+                        pair = next(((a, b) for a in left_docs for b in right_docs
+                                     if a.doc_id != b.doc_id), None)
+                        if pair:
+                            parts = [dict(claim, text=left, doc_id=pair[0].doc_id),
+                                     dict(claim, text=right, doc_id=pair[1].doc_id)]
+                            break
+                    position = text.find(separator, position + 1)
+                if parts:
+                    break
+            if parts:
+                kept.extend(parts)
+                split_found = True
+        report["claims"] = kept
+        report["citations"] = sorted({c.get("doc_id") for c in kept
+                                      if isinstance(c.get("doc_id"), str) and c["doc_id"]})
+        if split_found or not kept:
+            report["abstain"] = True
+        if not kept:
+            report["answer"] = "Không đủ bằng chứng đã quan sát để đưa ra kết luận."
+        return report
